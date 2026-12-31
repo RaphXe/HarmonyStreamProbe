@@ -3,6 +3,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $project = $PSScriptRoot
+# Refuse legacy staging layouts that would silently bundle a player APK.
+$raw = Join-Path $project 'entry/src/main/resources/rawfile'
+$unexpected = Get-ChildItem -LiteralPath $raw -Recurse -File -Filter '*.apk' | Where-Object {
+  $_.FullName -notin @((Join-Path $raw 'a2oh/framework-probe.apk'), (Join-Path $raw 'a2oh/framework-res.apk'))
+}
+if ($unexpected) { throw 'Keep game APKs outside rawfile. Players import their own copy in the launcher.' }
 $env:DEVECO_SDK_HOME = Join-Path $DevEcoRoot 'sdk'
 $env:JAVA_HOME = Join-Path $DevEcoRoot 'jbr'
 $env:HVIGOR_USER_HOME = Join-Path $project '.hvigor-user'

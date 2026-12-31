@@ -1,6 +1,5 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { childProcessManager, common } from '@kit.AbilityKit';
-import { media } from '@kit.MediaKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { inputMethod } from '@kit.IMEKit';
@@ -9,8 +8,7 @@ import streamprobe from 'libstreamprobe.so';
 import { GuestBrowser, BrowserPacket } from './GuestBrowser';
 import { webview } from '@kit.ArkWeb';
 
-const SAMPLE: string = 'hevc-sample.mp4';
-
+import { GamePackage, PackageResult, APK_VERSION } from './GamePackage';
 class GuestVideoRect {
   x: number;
   y: number;
@@ -104,14 +102,12 @@ class VideoSurface extends XComponentController {
 @Entry
 @Component
 struct Index {
-  @State private capability: string = '正在查询硬件解码能力';
-  @State private playback: string = '等待 Surface';
-  @State private surfaceId: string = '';
-  @State private activeTouches: string = '未收到触控';
-  @State private maxTouches: number = 0;
-  @State private busy: boolean = false;
+  @State private ready: boolean = false;
+  @State private processing: boolean = true;
+  @State private notice: string = '';
+  @State private compact: boolean = false;
   @State private guestFrame: image.PixelMap | undefined = undefined;
-  private guestPid: number = 0;
+  @State private guestPid: number = 0;
   private guestRoot: string = '';
   @State private guestWidth: number = 0;
   @State private guestVideo: GuestVideoRect = new GuestVideoRect();
@@ -132,11 +128,11 @@ struct Index {
   private guestTouchWriter: fileIo.File | undefined = undefined;
   private guestTouchIds: Set<number> = new Set<number>();
   @State private guestActive: boolean = false;
-  @State private useDirectVideo: boolean = false;
+  @State private useDirectVideo: boolean = true;
   private guestFrameNumber: number = 0;
   private guestGeneration: number = 0;
   private guestAuditPid: number = 0;
-  private guestStopRequested: boolean = false;
+  @State private guestStopRequested: boolean = false;
   private imeController: inputMethod.InputMethodController = inputMethod.getController();
   private imeState?: GuestImeState;
   private imeConnected: boolean = false;
@@ -153,11 +149,6 @@ struct Index {
   @State private webScripts: boolean = false;
   @State private webStorage: boolean = false;
   private browser: GuestBrowser = new GuestBrowser((event: BrowserPacket) => this.postBrowserEvent(event));
-  private controller: VideoSurface = new VideoSurface();
-  private player?: media.AVPlayer;
-  private resourceContext?: common.UIAbilityContext;
-  private openingGeneration: number = 0;
-
   aboutToAppear(): void {
     this.guestSurface.created = (id: string): void => {
       this.guestSurfaceId = id;
@@ -168,22 +159,8 @@ struct Index {
         if (this.guestActive && this.surfaceConnected) hilog.warn(0, 'StreamProbe', 'GUEST_VIDEO_SURFACE_LOST');
       }
     };
-    this.runA2ohRuntimeProbe(true);
-    this.capability = streamprobe.queryHevc();
-    hilog.info(0, 'StreamProbe', '%{public}s', this.capability);
-    this.controller.created = (id: string): void => {
-      this.surfaceId = id;
-      this.playback = 'Surface 就绪';
-    };
-    this.controller.destroyed = (id: string): void => {
-      if (id === this.surfaceId) {
-        this.surfaceId = '';
-        this.playback = 'Surface 已释放';
-        this.closePlayer();
-      }
-    };
+    this.inspectPackage();
   }
-
   aboutToDisappear(): void {
     this.requestGuestStop();
     this.closeTouchWriter();
@@ -472,23 +449,6 @@ struct Index {
     }
   }
 
-  private async runDexRuntimeCheck(): Promise<void> {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const dex = await context.resourceManager.getRawFileContent('dexjni-probe.dex');
-      if (dex.length < 8 || dex[0] !== 100 || dex[1] !== 101 || dex[2] !== 120 || dex[3] !== 10 || dex[7] !== 0) {
-        hilog.error(0, 'DexJniProbe', 'DEX_RESOURCE_INVALID');
-        return;
-      }
-      const version = String.fromCharCode(dex[4], dex[5], dex[6]);
-      hilog.info(0, 'DexJniProbe', 'DEX_RESOURCE_OK version=%{public}s bytes=%{public}d', version, dex.length);
-      const pid = await childProcessManager.startNativeChildProcess('libdexruntime.so:CheckDexRuntime', {});
-      hilog.info(0, 'DexJniProbe', 'NATIVE_CHILD_STARTED pid=%{public}d', pid);
-    } catch (error) {
-      hilog.error(0, 'DexJniProbe', 'HAP_PRECHECK_ERROR %{public}s', String(error));
-    }
-  }
-
   private async startCloudGuest(root: string): Promise<number> {
     // Surface creation is asynchronous and resource preparation can finish first.
     for (let attempt=0; !this.guestSurfaceId && attempt<50; ++attempt) {
@@ -512,72 +472,63 @@ struct Index {
       { entryParams: root });
   }
 
-  private async runA2ohRuntimeProbe(framework: boolean, cloud: boolean = false): Promise<void> {
-    const tag = cloud ? 'A2ohCloudLaunch' : (framework ? 'A2ohFramework' : 'A2ohDexProbe');
+  private async launchGame(): Promise<void> {
+    const tag = 'A2ohCloudLaunch';
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const root = context.filesDir + (cloud ? '/a2oh-cloud-probe' :
-        (framework ? '/a2oh-framework-probe' : '/a2oh-dex-probe'));
+      const root = context.filesDir + '/a2oh-cloud-probe';
       if (!fileIo.accessSync(root)) {
         fileIo.mkdirSync(root, true);
       }
       const files: string[] = [
         'core-oj.jar', 'core-libart.jar', 'okhttp.jar', 'bouncycastle.jar',
-        'apache-xml.jar', 'core-icu4j.jar'
+        'apache-xml.jar', 'core-icu4j.jar',
+
+        'framework.jar',
+        'ext.jar',
+        'telephony-common.jar',
+        'voip-common.jar',
+        'ims-common.jar',
+        'framework-atb-backward-compatibility.jar',
+        'conscrypt.jar',
+        'updatable-media.jar',
+        'framework-mediaprovider.jar',
+        'framework-statsd.jar',
+        'framework-permission.jar',
+        'framework-sdkextensions.jar',
+        'framework-wifi.jar',
+        'framework-tethering.jar',
+        'framework-probe.apk', 'framework-res.apk', 'resource-audit.dex', 'guest-build.prop',
+        'cloud-manifest.json', 'guest-ca-roots.json'
       ];
-      if (framework) {
-        files.push(
-          'framework.jar',
-          'ext.jar',
-          'telephony-common.jar',
-          'voip-common.jar',
-          'ims-common.jar',
-          'framework-atb-backward-compatibility.jar',
-          'conscrypt.jar',
-          'updatable-media.jar',
-          'framework-mediaprovider.jar',
-          'framework-statsd.jar',
-          'framework-permission.jar',
-          'framework-sdkextensions.jar',
-          'framework-wifi.jar',
-          'framework-tethering.jar',
-          'framework-probe.apk', 'framework-res.apk', 'resource-audit.dex', 'guest-build.prop'
-        );
-      } else {
-        files.push('dexjni-probe.dex');
+      this.guestActive = true;
+      this.guestStopRequested = false;
+      this.guestRoot = root;
+      for (const name of fileIo.listFileSync(root)) {
+        if (/^guest-(touch|stop|exited|ime)-[0-9]+$/.test(name)) fileIo.unlinkSync(root + '/' + name);
       }
-      if (cloud) {
-        if (this.guestActive) return;
-        this.guestActive = true;
-        this.guestStopRequested = false;
-        this.guestRoot = root;
-        files.push('StarRailCloud_4.8.0.apk', 'cloud-manifest.json', 'guest-ca-roots.json');
-        for (const name of fileIo.listFileSync(root)) {
-          if (/^guest-(touch|stop|exited|ime)-[0-9]+$/.test(name)) fileIo.unlinkSync(root + '/' + name);
-        }
-        this.guestGeneration += 1;
-        this.guestPid = 0;
-        this.shownVideo = false;
-        this.surfaceConnected = false;
-        this.guestVideo = new GuestVideoRect();
-        this.guestAuditPid = 0;
-        this.guestFrameNumber = 0;
-        this.guestTouchSequence = 0;
-        this.closeTouchWriter();
-        this.guestTouchIds.clear();
-        this.setGuestZoom(1);
-        this.releaseGuestIme();
-        await this.refreshGuestNetwork(root);
-        const previousFrame = this.guestFrame;
-        this.guestFrame = undefined;
-        if (previousFrame) await previousFrame.release();
-        for (const suffix of ['rgba', 'pending', 'tmp']) {
-          const file = root + '/window-frame.' + suffix;
-          if (fileIo.accessSync(file)) fileIo.unlinkSync(file);
-        }
+      this.guestGeneration += 1;
+      this.guestPid = 0;
+      this.shownVideo = false;
+      this.surfaceConnected = false;
+      this.guestVideo = new GuestVideoRect();
+      this.guestAuditPid = 0;
+      this.guestFrameNumber = 0;
+      this.guestTouchSequence = 0;
+      this.closeTouchWriter();
+      this.guestTouchIds.clear();
+      this.setGuestZoom(1);
+      this.releaseGuestIme();
+      await this.refreshGuestNetwork(root);
+      const previousFrame = this.guestFrame;
+      this.guestFrame = undefined;
+      if (previousFrame) await previousFrame.release();
+      for (const suffix of ['rgba', 'pending', 'tmp']) {
+        const file = root + '/window-frame.' + suffix;
+        if (fileIo.accessSync(file)) fileIo.unlinkSync(file);
       }
       for (const name of files) {
-        const resource = name === 'dexjni-probe.dex' ? name : 'a2oh/' + name;
+        const resource = 'a2oh/' + name;
         const bytes = await context.resourceManager.getRawFileContent(resource);
         const file = fileIo.openSync(root + '/' + name,
           fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
@@ -587,54 +538,30 @@ struct Index {
           const written = fileIo.writeSync(file.fd, contents);
           if (written !== bytes.byteLength) {
             hilog.error(0, tag, 'ART_BOOT_FILE_INCOMPLETE %{public}s', name);
-            if (cloud) this.guestActive = false;
-            return;
+            throw new Error('Incomplete runtime asset');
           }
         } finally {
           fileIo.closeSync(file);
         }
       }
-      if (cloud) this.installGuestCaRoots(root);
-      if (framework && !cloud) {
-        const serverPid = await childProcessManager.startNativeChildProcess(
-          'liba2ohprobe_runner.so:RunBinderTransactionServer', { entryParams: root });
-        hilog.info(0, tag, 'BINDER_SERVER_CHILD_STARTED pid=%{public}d', serverPid);
-      }
-      const entry = cloud ? 'RunCloudStartupDiagnostic' : (framework ? 'RunFrameworkProbe' : 'RunA2ohProbe');
-      const pid = cloud ? await this.startCloudGuest(root) : await childProcessManager.startNativeChildProcess('liba2ohprobe_runner.so:' + entry, { entryParams: root });
+      this.installGuestCaRoots(root);
+      const pid = await this.startCloudGuest(root);
       hilog.info(0, tag, 'ART_NATIVE_CHILD_STARTED pid=%{public}d', pid);
-      if (cloud) {
+      this.guestPid = pid;
+      try {
         const touchFile = fileIo.openSync(root + '/guest-touch-' + pid,
           fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
         fileIo.closeSync(touchFile);
-        this.guestPid = pid;
-        this.readGuestFrame(root, pid, this.guestGeneration);
+      } catch (_) {
+        // The first gesture also creates this file. Keep tracking the running child.
+        hilog.warn(0, tag, 'TOUCH_QUEUE_INIT_FAILED');
       }
-      // Cloud SDK diagnostics stay in the app sandbox, outside public hilog.
-      if (cloud) return;
-      const stem = '/art';
-      setTimeout((): void => {
-        try {
-          if (framework && fileIo.accessSync(root + stem + '-output.log')) {
-            const partial = fileIo.readTextSync(root + stem + '-output.log');
-            if (partial.length > 0 && !partial.includes('FRAMEWORK: COMPLETE')) {
-              hilog.info(0, tag, 'ART_PARTIAL_STDOUT %{public}s', partial.slice(-1900));
-            }
-          }
-          const diagnostics = fileIo.readTextSync(root + stem + '-errors.log');
-          if (diagnostics.length > 0) {
-            hilog.info(0, tag, 'ART_STDERR %{public}s', diagnostics.slice(-1700));
-          }
-        } catch (_) {
-          hilog.warn(0, tag, 'ART_STDERR_UNAVAILABLE');
-        }
-      }, 4500);
+      this.readGuestFrame(root, pid, this.guestGeneration);
     } catch (error) {
-      if (cloud) this.guestActive = false;
-      hilog.error(0, tag, 'ART_PREPARE_FAILED %{public}s', String(error));
+      hilog.error(0, tag, 'ART_PREPARE_FAILED');
+      throw new Error('Unable to prepare guest');
     }
   }
-
   private installGuestCaRoots(root: string): void {
     const folder = root + '/etc/security/cacerts';
     if (!fileIo.accessSync(folder)) fileIo.mkdirSync(folder, true);
@@ -662,11 +589,7 @@ struct Index {
   private async readGuestFrame(root: string, pid: number, generation: number): Promise<void> {
     if (generation !== this.guestGeneration) return;
     if (fileIo.accessSync(root + '/guest-exited-' + pid) || !streamprobe.guestProcessAlive(pid)) {
-      this.surfaceConnected = false;
-      this.guestVideo = new GuestVideoRect();
-      this.guestActive = false;
-      this.closeTouchWriter();
-      this.releaseGuestIme();
+      this.finishGuest();
       hilog.info(0, 'A2ohCloudLaunch', 'HOST_GUEST_EXITED pid=%{public}d', pid);
       return;
     }
@@ -761,11 +684,7 @@ struct Index {
       hilog.warn(0, 'A2ohCloudLaunch', 'HOST_GUEST_FRAME_FAILED %{public}s', String(error));
     }
     if (fileIo.accessSync(root + '/guest-exited-' + pid) || !streamprobe.guestProcessAlive(pid)) {
-      this.surfaceConnected = false;
-      this.guestVideo = new GuestVideoRect();
-      this.guestActive = false;
-      this.closeTouchWriter();
-      this.releaseGuestIme();
+      this.finishGuest();
       hilog.info(0, 'A2ohCloudLaunch', 'HOST_GUEST_EXITED pid=%{public}d', pid);
       return;
     }
@@ -855,7 +774,6 @@ struct Index {
       hilog.error(0, 'StreamProbe', 'HOST_GUEST_TOUCH_FAILED');
     }
     if (this.guestTouchIds.size === 0) this.closeTouchWriter();
-    if (action !== 'move') this.activeTouches = `客体触控 ${action} · ${points.length} 触点`;
   }
 
   private async auditGuestFrameImport(root: string, pid: number, generation: number): Promise<void> {
@@ -893,88 +811,6 @@ struct Index {
     } finally { await map.release(); }
   }
 
-
-  async closePlayer(): Promise<void> {
-    this.openingGeneration += 1;
-    const player = this.player;
-    const context = this.resourceContext;
-    this.player = undefined;
-    this.resourceContext = undefined;
-    try {
-      if (player) {
-        await player.release();
-      }
-    } catch (_) {
-      hilog.warn(0, 'StreamProbe', 'AVPlayer release returned an error');
-    }
-    if (context) {
-      await context.resourceManager.closeRawFd(SAMPLE).catch((): void => {});
-    }
-    this.busy = false;
-  }
-
-  async playSample(): Promise<void> {
-    this.busy = true;
-    const surfaceId = this.surfaceId;
-    if (this.player?.state === 'completed') {
-      try {
-        await this.player.play();
-      } catch (_) {
-        this.playback = '重播失败';
-        await this.closePlayer();
-      }
-      return;
-    }
-    const generation = ++this.openingGeneration;
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    try {
-      const player = await media.createAVPlayer();
-      if (generation !== this.openingGeneration || surfaceId !== this.surfaceId) {
-        await player.release();
-        this.busy = false;
-        return;
-      }
-      this.player = player;
-      player.on('error', (error) => {
-        this.playback = `播放错误 ${error.code}`;
-        hilog.error(0, 'StreamProbe', 'AVPlayer error %{public}d', error.code);
-        this.closePlayer();
-      });
-      player.on('startRenderFrame', () => {
-        this.playback = `首帧已送显 · ${player.width} × ${player.height}`;
-        hilog.info(0, 'StreamProbe', 'FIRST_FRAME width=%{public}d height=%{public}d', player.width, player.height);
-      });
-      player.on('stateChange', async (state) => {
-        if (this.player !== player) {
-          return;
-        }
-        try {
-          if (state === 'initialized') {
-            player.surfaceId = surfaceId;
-            await player.prepare();
-          } else if (state === 'prepared') {
-            await player.play();
-          } else if (state === 'completed') {
-            this.playback = '样本播放完成';
-            this.busy = false;
-          }
-        } catch (_) {
-          this.playback = '播放器状态转换失败';
-          await this.closePlayer();
-        }
-      });
-      const fd = await context.resourceManager.getRawFd(SAMPLE);
-      if (this.player !== player) {
-        await context.resourceManager.closeRawFd(SAMPLE);
-        return;
-      }
-      this.resourceContext = context;
-      player.fdSrc = fd;
-    } catch (_) {
-      this.playback = '无法打开样本或初始化播放器';
-      await this.closePlayer();
-    }
-  }
 
   private guestFit(): number {
     if (!this.guestWidth || !this.guestHeight || !this.guestViewWidth || !this.guestViewHeight) return 1;
@@ -1025,99 +861,219 @@ struct Index {
     })
   }
 
+  private packages(): GamePackage {
+    return new GamePackage(this.getUIContext().getHostContext() as common.UIAbilityContext);
+  }
+
+  private async inspectPackage(): Promise<void> {
+    this.notice = '正在检查本地安装包…';
+    const result = await this.packages().check();
+    this.ready = result === PackageResult.Valid;
+    this.notice = this.packageMessage(result);
+    this.processing = false;
+  }
+
+  private packageMessage(result: PackageResult): string {
+    if (result === PackageResult.Mismatch) return '安装包校验失败，请选择完整的官方 ' + APK_VERSION + ' 版 APK。';
+    if (result === PackageResult.Unreadable) return '无法读取安装包，请确认文件可用并检查剩余空间。';
+    return '';
+  }
+
+  private async importPackage(): Promise<void> {
+    if (this.processing || this.guestActive) return;
+    this.processing = true;
+    this.notice = '等待选择安装包…';
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const result = await this.packages().select(context, () => { this.notice = '正在导入并校验文件…'; });
+      if (result === PackageResult.Valid) this.ready = true;
+      this.notice = this.packageMessage(result);
+    } catch (_) {
+      this.notice = this.packageMessage(PackageResult.Unreadable);
+    } finally {
+      this.processing = false;
+    }
+  }
+
+  private async enterGame(): Promise<void> {
+    if (!this.ready || this.processing || this.guestActive) return;
+    this.processing = true;
+    this.notice = '正在复核安装包…';
+    try {
+      const result = await this.packages().check();
+      if (result !== PackageResult.Valid) {
+        this.ready = false;
+        this.notice = this.packageMessage(result) || '安装包已移除，请重新选择。';
+        return;
+      }
+      this.notice = '';
+      await this.launchGame();
+    } catch (_) {
+      this.notice = '启动失败，请检查设备空间和运行环境后重试。';
+      this.guestActive = false;
+    } finally {
+      this.processing = false;
+    }
+  }
+
+  private finishGuest(): void {
+    this.guestGeneration += 1;
+    this.surfaceConnected = false;
+    this.guestVideo = new GuestVideoRect();
+    this.guestActive = false;
+    this.guestPid = 0;
+    this.closeTouchWriter();
+    this.releaseGuestIme();
+    if (!this.guestStopRequested) this.notice = '游戏进程已退出。可重新进入或切换显示模式。';
+    const last = this.guestFrame;
+    this.guestFrame = undefined;
+    if (last) last.release().catch(() => {});
+    this.guestStopRequested = false;
+  }
+
+  private confirmStop(): void {
+    if (this.guestStopRequested || this.guestPid <= 0) return;
+    const generation = this.guestGeneration;
+    this.getUIContext().showAlertDialog({
+      title: '返回启动器？',
+      message: '请先在游戏内结束云游戏，直接关闭客户端可能会继续计时。',
+      primaryButton: { value: '继续游戏', action: () => {} },
+      secondaryButton: { value: '返回启动器', action: () => {
+        if (generation === this.guestGeneration) this.requestGuestStop();
+      } }
+    });
+  }
+
+  onBackPress(): boolean {
+    if (this.browserOpen) { this.browser.back(); return true; }
+    if (!this.guestActive) return false;
+    if (this.guestZoom > 1) this.setGuestZoom(1);
+    else this.confirmStop();
+    return true;
+  }
+
+  @Builder
+  private launcher() {
+    Stack({alignContent: Alignment.Start}) {
+      Image($r('app.media.night_train')).width('100%').height('100%').objectFit(ImageFit.Cover)
+        .hitTestBehavior(HitTestMode.None)
+      Column().width('100%').height('100%')
+        .linearGradient({ angle: 90, colors: [['#B3031329', 0], ['#69031429', 0.43], ['#00031429', 0.78]] })
+        .hitTestBehavior(HitTestMode.None)
+      Scroll() {
+        Column() {
+          Text('星轨云端').fontSize(this.compact ? 34 : 52).fontWeight(FontWeight.Bold)
+            .fontColor('#FFF8E9').letterSpacing(4)
+          Text('云·崩坏：星穹铁道').fontSize(this.compact ? 17 : 21).fontColor('#C4D9F1')
+            .margin({top: 6, bottom: this.compact ? 16 : 34})
+          if (this.ready) {
+            Text('已校验  ·  官方客户端 ' + APK_VERSION).fontColor('#F8DB9F').fontSize(15)
+            Row({space: 8}) {
+              Text('视频直显').fontColor('#F2F5FA').fontSize(15)
+              Toggle({ type: ToggleType.Switch, isOn: this.useDirectVideo })
+                .selectedColor('#DCB56C').enabled(!this.processing)
+                .onChange((value: boolean) => { this.useDirectVideo = value; })
+              Text(this.useDirectVideo ? '优先直显' : '兼容显示').fontColor('#B5C8DD').fontSize(13)
+            }.margin({top: 6})
+          } else {
+            Text('首次使用，请导入官方 ' + APK_VERSION + ' 版 APK。')
+              .fontSize(16).fontColor('#F1F5FF').lineHeight(25)
+            Text('仅在本机校验，原文件会保留。').fontSize(14).fontColor('#B5C8DD').margin({top: 5})
+          }
+          if (this.notice) {
+            Text(this.notice).fontSize(14).fontColor(this.processing ? '#BBD9F5' : '#FFB5A1')
+              .margin({top: 10}).lineHeight(21)
+          }
+          Button({ type: ButtonType.Normal }) {
+            Row({space: 12}) {
+              if (this.processing) {
+                LoadingProgress().width(19).height(19).color('#162B40')
+              }
+              Text(this.processing ? '请稍候' : (this.ready ? '进入游戏' : '选择 APK 文件'))
+                .fontSize(18).fontWeight(FontWeight.Bold).fontColor('#102039')
+            }
+          }
+          .width('100%').constraintSize({maxWidth: 292}).height(this.compact ? 46 : 54)
+          .borderRadius(12).backgroundColor('#F7D89A').margin({top: this.compact ? 14 : 24})
+          .enabled(!this.processing).onClick(() => {
+            if (this.ready) this.enterGame();
+            else this.importPackage();
+          })
+          if (this.ready) {
+            Button('重新选择 APK', {type: ButtonType.Normal})
+              .fontSize(14).fontColor('#D4E2F3').backgroundColor(Color.Transparent)
+              .height(42).enabled(!this.processing).onClick(() => { this.importPackage(); })
+          }
+        }
+        .alignItems(HorizontalAlign.Start).width('100%').padding({top: 16, bottom: 16})
+      }
+      .width('48%').constraintSize({maxWidth: 430}).margin({left: '8%'}).scrollBar(BarState.Off)
+    }.width('100%').height('100%').backgroundColor('#03172D')
+    .onAreaChange((_old: Area, area: Area) => { this.compact = Number(area.height) < 460; })
+  }
+
   build() {
     Stack() {
-    Column({ space: 12 }) {
-      if (this.guestActive || this.guestFrame) {
-        this.guestDisplay()
-      } else {
-        Text('HEVC 与多点触控').fontSize(22).fontColor(Color.White)
-        Text(this.capability).fontSize(14).fontColor('#d6e3eb')
-        XComponent({ id: 'probeSurface', type: XComponentType.SURFACE, controller: this.controller })
-        .layoutWeight(1)
-        .width('100%')
-        .backgroundColor('#080c10')
-        .onTouch((event: TouchEvent) => {
-          const labels = event.touches.map((point: TouchObject): string => `#${point.id} (${Math.round(point.x)}, ${Math.round(point.y)})`);
-          this.maxTouches = Math.max(this.maxTouches, labels.length);
-          this.activeTouches = `触点 ${labels.length}（峰值 ${this.maxTouches}） ${labels.join('  ')}`;
-        })
-      }
-      if (this.guestActive || this.guestFrame) {
-        Row({space: 10}) {
-          if (this.guestZoom > 1) {
-            Text('拖动画面读字').fontSize(16).fontColor(Color.White)
-            Button('恢复操作').onClick(() => this.setGuestZoom(1))
-          }
-          if (!this.guestActive) {
-            Button(this.useDirectVideo ? '直显' : '兼容显示')
-              .onClick(() => { this.useDirectVideo = !this.useDirectVideo; })
-          }
-          Button(this.guestZoom === 2 ? '放大 3×' : '放大 2×')
-            .onClick(() => this.setGuestZoom(this.guestZoom === 2 ? 3 : 2))
-          Blank()
-          Button(this.guestActive ? '停止云星铁' : '云星铁冷启动诊断').onClick(() => {
-            if (!this.guestActive) { this.runA2ohRuntimeProbe(true, true); return; }
-            if (this.guestPid > 0) this.requestGuestStop();
-          })
-        }.width('100%').padding({left: 8, right: 8, bottom: 6})
-      } else {
-        Text(this.playback).fontSize(14).fontColor(Color.White)
-        Text(this.activeTouches).fontSize(14).fontColor('#d6e3eb').maxLines(2)
-        Row({space: 8}) {
-          Text('视频直显（实验）').fontSize(14).fontColor(Color.White)
-          Toggle({ type: ToggleType.Switch, isOn: this.useDirectVideo })
-            .onChange((value: boolean) => { this.useDirectVideo = value; })
-        }
-        Button(this.guestActive ? '停止云星铁' : '云星铁冷启动诊断').onClick(() => {
-          if (!this.guestActive) { this.runA2ohRuntimeProbe(true, true); return; }
-          if (this.guestPid <= 0) return;
-          this.requestGuestStop();
-        })
-        Button('复测 DEX / JNI').onClick(() => { this.runA2ohRuntimeProbe(false); })
-        Button('播放 HEVC 测试片段').enabled(this.surfaceId.length > 0 && !this.busy)
-          .onClick(() => { this.playSample(); })
-      }
-    }
-    .padding((this.guestActive || this.guestFrame) ? 0 : 20)
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#101820')
-    if (this.checkBrowser) {
-      Web({ src: 'resource://rawfile/guest-web-check.html?probe=1', controller: this.checkController, incognitoMode: true })
-        .width(1).height(1).hitTestBehavior(HitTestMode.None)
-        .javaScriptAccess(true)
-        .onPageEnd(() => {
-          this.checkController.runJavaScript('document.title').then((state: string) => {
-            if (state === 'guest-local-ready' || state === '"guest-local-ready"') {
-              this.postBrowserEvent({web: 'probeReady', id: 0});
-            } else hilog.warn(0, 'A2ohCloudLaunch', 'HOST_WEB_LOCAL_PROBE_MISMATCH');
-          }).catch(() => {}).finally(() => { this.checkBrowser = false; });
-        })
-    }
-    if (this.browserOpen) {
-      Column() {
-        Web({ src: this.browser.document(), controller: this.browser.controller, incognitoMode: true })
-          .width('100%').layoutWeight(1)
-          .javaScriptAccess(this.webScripts)
-          .domStorageAccess(this.webStorage)
-          .fileAccess(false)
-          .javaScriptProxy({object: this.browser.jsInterface, name: 'JSInterface',
-            methodList: ['gt4Notify'], controller: this.browser.controller})
-          .onControllerAttached(() => this.browser.attached())
-          .onLoadIntercept((event) => this.browser.intercept(event.data))
-          .onPageBegin((event) => this.browser.started(event.url))
-          .onPageEnd((event) => { this.browser.finished(event.url); this.browserStatus = ''; })
-          .onErrorReceive((event) => {
-            if (event.request.isMainFrame() && event.request.getRequestUrl() !== 'about:blank') {
-              this.browserStatus = '验证页面加载失败，请返回后重试';
-              this.browser.failed(event.error.getErrorCode());
+      if (this.guestActive) {
+        Column() {
+          this.guestDisplay()
+          Row({space: 8}) {
+            if (this.guestZoom > 1) {
+              Button('恢复操作').onClick(() => this.setGuestZoom(1))
             }
+            Button(this.guestZoom === 2 ? '放大 3×' : '放大 2×')
+              .enabled(this.guestPid > 0)
+              .onClick(() => this.setGuestZoom(this.guestZoom === 2 ? 3 : 2))
+            Blank()
+            Button(this.guestStopRequested ? '正在退出…' : '返回启动器')
+              .enabled(this.guestPid > 0 && !this.guestStopRequested)
+              .onClick(() => this.confirmStop())
+          }.width('100%').padding({left: 12, right: 12, top: 4, bottom: 4})
+        }.width('100%').height('100%').backgroundColor('#031323')
+        if (!this.guestFrame) {
+          Column({space: 14}) {
+            LoadingProgress().color('#F7D89A').width(38).height(38)
+            Text('正在启动云游戏…').fontSize(17).fontColor('#F5ECD9')
+          }.hitTestBehavior(HitTestMode.None)
+        }
+      } else {
+        this.launcher()
+      }
+      if (this.checkBrowser) {
+        Web({ src: 'resource://rawfile/guest-web-check.html?probe=1', controller: this.checkController, incognitoMode: true })
+          .width(1).height(1).hitTestBehavior(HitTestMode.None)
+          .javaScriptAccess(true)
+          .onPageEnd(() => {
+            this.checkController.runJavaScript('document.title').then((state: string) => {
+              if (state === 'guest-local-ready' || state === '"guest-local-ready"') {
+                this.postBrowserEvent({web: 'probeReady', id: 0});
+              } else hilog.warn(0, 'A2ohCloudLaunch', 'HOST_WEB_LOCAL_PROBE_MISMATCH');
+            }).catch(() => {}).finally(() => { this.checkBrowser = false; });
           })
-        if (this.browserStatus.length > 0) { Text(this.browserStatus).fontColor(Color.White).fontSize(14) }
-        Button('返回登录页').onClick(() => this.browser.back()).margin(8)
-      }.width('100%').height('100%').backgroundColor('#101820')
-    }
+      }
+      if (this.browserOpen) {
+        Column() {
+          Web({ src: this.browser.document(), controller: this.browser.controller, incognitoMode: true })
+            .width('100%').layoutWeight(1)
+            .javaScriptAccess(this.webScripts)
+            .domStorageAccess(this.webStorage)
+            .fileAccess(false)
+            .javaScriptProxy({object: this.browser.jsInterface, name: 'JSInterface',
+              methodList: ['gt4Notify'], controller: this.browser.controller})
+            .onControllerAttached(() => this.browser.attached())
+            .onLoadIntercept((event) => this.browser.intercept(event.data))
+            .onPageBegin((event) => this.browser.started(event.url))
+            .onPageEnd((event) => { this.browser.finished(event.url); this.browserStatus = ''; })
+            .onErrorReceive((event) => {
+              if (event.request.isMainFrame() && event.request.getRequestUrl() !== 'about:blank') {
+                this.browserStatus = '验证页面加载失败，请返回后重试';
+                this.browser.failed(event.error.getErrorCode());
+              }
+            })
+          if (this.browserStatus.length > 0) { Text(this.browserStatus).fontColor(Color.White).fontSize(14) }
+          Button('返回登录页').onClick(() => this.browser.back()).margin(8)
+        }.width('100%').height('100%').backgroundColor('#101820')
+      }
     }.width('100%').height('100%')
   }
 }

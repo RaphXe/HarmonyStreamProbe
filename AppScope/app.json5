@@ -1,10 +1,10 @@
 {
   app: {
     bundleName: "com.example.harmonystreamprobe",
-    vendor: "Local diagnostics",
-    versionCode: 1,
-    versionName: "0.1.0",
-    icon: "$media:probe_icon",
+    vendor: "HarmonyStreamProbe",
+    versionCode: 2,
+    versionName: "0.2.0",
+    icon: "$media:star_orbit",
     label: "$string:app_name"
   }
 }

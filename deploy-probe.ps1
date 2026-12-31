@@ -20,8 +20,11 @@ $outCert = Join-Path $root 'probe-signature.cer'
 $outProfile = Join-Path $root 'probe-profile.p7b'
 & $java -jar $check verify-app -inFile $hap -outCertChain $outCert -outProfile $outProfile | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'HAP signature verification failed.' }
+$processes = @(& $hdc -t $target shell "ps -A -o NAME | grep $bundle")
+if ($processes.Count -gt 1 -or ($processes.Count -eq 1 -and $processes[0].Trim() -ne $bundle)) {
+  throw 'A guest process is active. Exit the game before installing.'
+}
 $install = @(& $hdc -t $target install -r $hap)
 $install
 if ($LASTEXITCODE -ne 0 -or ($install -join ' ') -notmatch '(?i)successfully|success$') { throw 'The device did not confirm HAP installation.' }
 & $hdc -t $target shell aa start -b $bundle -a EntryAbility
-& $hdc -t $target shell 'hilog -T StreamProbe -z 20'
