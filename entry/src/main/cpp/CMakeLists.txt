@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.5.0)
+project(streamprobe LANGUAGES CXX)
+add_library(streamprobe SHARED probe.cpp)
+target_compile_features(streamprobe PRIVATE cxx_std_17)
+target_link_libraries(streamprobe PRIVATE libace_napi.z.so libnative_media_codecbase.so libnative_media_core.so)
+
+add_library(dexruntime SHARED dexruntime.cpp)
+target_compile_features(dexruntime PRIVATE cxx_std_17)
+target_link_libraries(dexruntime PRIVATE libhilog_ndk.z.so dl)
+
+add_library(a2ohprobe_runner SHARED dexrunner.cpp framework_queue.cpp framework_binder.cpp framework_parcel.cpp framework_binder_transaction.cpp framework_display.cpp framework_vector.cpp framework_bitmap.cpp framework_rendernode.cpp framework_text.cpp framework_motion.cpp guest_sockets.cpp framework_layout.cpp guest_huks.cpp guest_audio.cpp)
+target_compile_features(a2ohprobe_runner PRIVATE cxx_std_17)
+# The software compositor converts every decoded pixel, including in debug HAPs.
+set_source_files_properties(framework_vector.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+add_library(a2ohndk SHARED guest_looper.cpp guest_window.cpp)
+target_compile_features(a2ohndk PRIVATE cxx_std_17)
+target_link_libraries(a2ohprobe_runner PRIVATE a2ohndk)
+target_link_libraries(a2ohprobe_runner PRIVATE libhilog_ndk.z.so libhuks_ndk.z.so libohaudio.so libnative_display_manager.so libnative_vsync.so libnative_drawing.so libimage_source.so libpixelmap.so libz.so dl)
+target_link_libraries(a2ohndk PRIVATE libnative_window.so libnative_vsync.so libnative_display_manager.so)
+target_link_libraries(a2ohprobe_runner PRIVATE libnative_image.so libnative_window.so libnative_buffer.so)
+add_library(hspaudio SHARED guest_sles.cpp)
+target_link_libraries(hspaudio PRIVATE -Wl,--no-as-needed libOpenSLES.so -Wl,--as-needed)
+add_library(hspmedia SHARED guest_media.cpp)
+target_compile_features(hspmedia PRIVATE cxx_std_17)
+target_link_libraries(hspmedia PRIVATE libnative_media_vdec.so libnative_media_core.so libnative_media_codecbase.so libnative_window.so libEGL.so -Wl,--no-as-needed libGLESv2.so -Wl,--as-needed)
+
+add_library(hspmediajni SHARED guest_media_jni.cpp)
+target_compile_features(hspmediajni PRIVATE cxx_std_17)
+target_link_libraries(hspmediajni PRIVATE libnative_media_vdec.so libnative_media_core.so libnative_media_codecbase.so)
+
+target_link_libraries(streamprobe PRIVATE libchild_process.so libipc_capi.so libnative_window.so libhilog_ndk.z.so)
+target_link_libraries(a2ohprobe_runner PRIVATE libipc_capi.so)
+target_link_libraries(hspmedia PRIVATE a2ohndk libhilog_ndk.z.so)
