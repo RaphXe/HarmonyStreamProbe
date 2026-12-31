@@ -866,7 +866,7 @@ struct Index {
   }
 
   private async inspectPackage(): Promise<void> {
-    this.notice = '正在检查本地安装包…';
+    this.notice = '检查中…';
     const result = await this.packages().check();
     this.ready = result === PackageResult.Valid;
     this.notice = this.packageMessage(result);
@@ -874,18 +874,18 @@ struct Index {
   }
 
   private packageMessage(result: PackageResult): string {
-    if (result === PackageResult.Mismatch) return '安装包校验失败，请选择完整的官方 ' + APK_VERSION + ' 版 APK。';
-    if (result === PackageResult.Unreadable) return '无法读取安装包，请确认文件可用并检查剩余空间。';
+    if (result === PackageResult.Mismatch) return '校验失败，请选择官方 ' + APK_VERSION + ' 版 APK。';
+    if (result === PackageResult.Unreadable) return '读取失败，请检查文件和剩余空间。';
     return '';
   }
 
   private async importPackage(): Promise<void> {
     if (this.processing || this.guestActive) return;
     this.processing = true;
-    this.notice = '等待选择安装包…';
+    this.notice = '选择文件…';
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const result = await this.packages().select(context, () => { this.notice = '正在导入并校验文件…'; });
+      const result = await this.packages().select(context, () => { this.notice = '校验中…'; });
       if (result === PackageResult.Valid) this.ready = true;
       this.notice = this.packageMessage(result);
     } catch (_) {
@@ -898,7 +898,7 @@ struct Index {
   private async enterGame(): Promise<void> {
     if (!this.ready || this.processing || this.guestActive) return;
     this.processing = true;
-    this.notice = '正在复核安装包…';
+    this.notice = '校验中…';
     try {
       const result = await this.packages().check();
       if (result !== PackageResult.Valid) {
@@ -909,7 +909,7 @@ struct Index {
       this.notice = '';
       await this.launchGame();
     } catch (_) {
-      this.notice = '启动失败，请检查设备空间和运行环境后重试。';
+      this.notice = '启动失败，请重试。';
       this.guestActive = false;
     } finally {
       this.processing = false;
@@ -924,7 +924,7 @@ struct Index {
     this.guestPid = 0;
     this.closeTouchWriter();
     this.releaseGuestIme();
-    if (!this.guestStopRequested) this.notice = '游戏进程已退出。可重新进入或切换显示模式。';
+    if (!this.guestStopRequested) this.notice = '游戏已退出。';
     const last = this.guestFrame;
     this.guestFrame = undefined;
     if (last) last.release().catch(() => {});
@@ -952,64 +952,84 @@ struct Index {
     return true;
   }
 
+  // One fixed-size mark, independent of the display resolution and guest surface.
+  private orbit: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+
+  private drawOrbit(): void {
+    const ctx = this.orbit;
+    ctx.clearRect(0, 0, 280, 100);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#515151';
+    ctx.beginPath();
+    ctx.moveTo(0, 50.5);
+    ctx.lineTo(81, 50.5);
+    ctx.moveTo(199, 50.5);
+    ctx.lineTo(280, 50.5);
+    ctx.stroke();
+    ctx.strokeStyle = '#9D9D9D';
+    ctx.beginPath();
+    ctx.ellipse(140, 50, 54, 13, -Math.PI / 6, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = '#101010';
+    ctx.strokeStyle = '#F1F1F1';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(140, 7);
+    ctx.bezierCurveTo(144, 43, 145, 46, 174, 50);
+    ctx.bezierCurveTo(145, 54, 144, 57, 140, 93);
+    ctx.bezierCurveTo(136, 57, 135, 54, 106, 50);
+    ctx.bezierCurveTo(135, 46, 136, 43, 140, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
   @Builder
   private launcher() {
-    Stack({alignContent: Alignment.Start}) {
-      Image($r('app.media.night_train')).width('100%').height('100%').objectFit(ImageFit.Cover)
-        .hitTestBehavior(HitTestMode.None)
-      Column().width('100%').height('100%')
-        .linearGradient({ angle: 90, colors: [['#B3031329', 0], ['#69031429', 0.43], ['#00031429', 0.78]] })
-        .hitTestBehavior(HitTestMode.None)
-      Scroll() {
-        Column() {
-          Text('星轨云端').fontSize(this.compact ? 34 : 52).fontWeight(FontWeight.Bold)
-            .fontColor('#FFF8E9').letterSpacing(4)
-          Text('云·崩坏：星穹铁道').fontSize(this.compact ? 17 : 21).fontColor('#C4D9F1')
-            .margin({top: 6, bottom: this.compact ? 16 : 34})
-          if (this.ready) {
-            Text('已校验  ·  官方客户端 ' + APK_VERSION).fontColor('#F8DB9F').fontSize(15)
-            Row({space: 8}) {
-              Text('视频直显').fontColor('#F2F5FA').fontSize(15)
-              Toggle({ type: ToggleType.Switch, isOn: this.useDirectVideo })
-                .selectedColor('#DCB56C').enabled(!this.processing)
-                .onChange((value: boolean) => { this.useDirectVideo = value; })
-              Text(this.useDirectVideo ? '优先直显' : '兼容显示').fontColor('#B5C8DD').fontSize(13)
-            }.margin({top: 6})
-          } else {
-            Text('首次使用，请导入官方 ' + APK_VERSION + ' 版 APK。')
-              .fontSize(16).fontColor('#F1F5FF').lineHeight(25)
-            Text('仅在本机校验，原文件会保留。').fontSize(14).fontColor('#B5C8DD').margin({top: 5})
-          }
-          if (this.notice) {
-            Text(this.notice).fontSize(14).fontColor(this.processing ? '#BBD9F5' : '#FFB5A1')
-              .margin({top: 10}).lineHeight(21)
-          }
-          Button({ type: ButtonType.Normal }) {
-            Row({space: 12}) {
-              if (this.processing) {
-                LoadingProgress().width(19).height(19).color('#162B40')
-              }
-              Text(this.processing ? '请稍候' : (this.ready ? '进入游戏' : '选择 APK 文件'))
-                .fontSize(18).fontWeight(FontWeight.Bold).fontColor('#102039')
+    Scroll() {
+      Column() {
+        Canvas(this.orbit).width(280).height(100).onReady(() => this.drawOrbit())
+          .hitTestBehavior(HitTestMode.None)
+        Text('星轨云端').fontSize(this.compact ? 28 : 36).fontWeight(FontWeight.Medium)
+          .letterSpacing(5).padding({left: 5}).fontColor('#F4F4F4')
+          .margin({top: this.compact ? 4 : 12})
+        Text('云·崩坏：星穹铁道  /  ' + APK_VERSION)
+          .fontSize(14).fontColor('#A8A8A8').margin({top: 8, bottom: this.compact ? 18 : 34})
+        Button({ type: ButtonType.Normal }) {
+          Row({space: 10}) {
+            if (this.processing) {
+              LoadingProgress().width(18).height(18).color('#222222')
             }
-          }
-          .width('100%').constraintSize({maxWidth: 292}).height(this.compact ? 46 : 54)
-          .borderRadius(12).backgroundColor('#F7D89A').margin({top: this.compact ? 14 : 24})
-          .enabled(!this.processing).onClick(() => {
-            if (this.ready) this.enterGame();
-            else this.importPackage();
-          })
-          if (this.ready) {
-            Button('重新选择 APK', {type: ButtonType.Normal})
-              .fontSize(14).fontColor('#D4E2F3').backgroundColor(Color.Transparent)
-              .height(42).enabled(!this.processing).onClick(() => { this.importPackage(); })
+            Text(this.processing ? this.notice : (this.ready ? '进入游戏' : '选择 APK 文件'))
+              .fontSize(17).fontWeight(FontWeight.Medium).fontColor('#101010')
           }
         }
-        .alignItems(HorizontalAlign.Start).width('100%').padding({top: 16, bottom: 16})
-      }
-      .width('48%').constraintSize({maxWidth: 430}).margin({left: '8%'}).scrollBar(BarState.Off)
-    }.width('100%').height('100%').backgroundColor('#03172D')
-    .onAreaChange((_old: Area, area: Area) => { this.compact = Number(area.height) < 460; })
+        .width('100%').height(this.compact ? 46 : 52).borderRadius(3).backgroundColor('#ECECEC')
+        .enabled(!this.processing).onClick(() => {
+          if (this.ready) this.enterGame();
+          else this.importPackage();
+        })
+        if (!this.processing && this.notice.length > 0) {
+          Text(this.notice).fontSize(14).fontColor('#D4D4D4').lineHeight(21)
+            .textAlign(TextAlign.Center).margin({top: 12})
+        }
+        if (this.ready) {
+          Row() {
+            Button('更换 APK', {type: ButtonType.Normal})
+              .fontSize(14).fontColor('#CDCDCD').backgroundColor(Color.Transparent)
+              .padding({left: 0, right: 14}).height(44)
+              .enabled(!this.processing).onClick(() => { this.importPackage(); })
+            Blank()
+            Text('视频直显').fontSize(14).fontColor('#CDCDCD').margin({right: 8})
+            Toggle({ type: ToggleType.Switch, isOn: this.useDirectVideo })
+              .selectedColor('#656565').switchPointColor('#F2F2F2')
+              .enabled(!this.processing).onChange((value: boolean) => { this.useDirectVideo = value; })
+          }.width('100%').margin({top: 8})
+        }
+      }.width('82%').constraintSize({maxWidth: 310}).padding({top: 20, bottom: 20})
+    }
+    .width('100%').height('100%').backgroundColor('#101010').scrollBar(BarState.Off)
+    .onAreaChange((_old: Area, area: Area) => { this.compact = Number(area.height) < 440; })
   }
 
   build() {
@@ -1019,21 +1039,20 @@ struct Index {
           this.guestDisplay()
           Row({space: 8}) {
             if (this.guestZoom > 1) {
-              Button('恢复操作').onClick(() => this.setGuestZoom(1))
+              Button('恢复操作').backgroundColor('#262626').fontColor('#EEEEEE').borderRadius(4).onClick(() => this.setGuestZoom(1))
             }
-            Button(this.guestZoom === 2 ? '放大 3×' : '放大 2×')
+            Button(this.guestZoom === 2 ? '放大 3×' : '放大 2×').backgroundColor('#262626').fontColor('#EEEEEE').borderRadius(4)
               .enabled(this.guestPid > 0)
               .onClick(() => this.setGuestZoom(this.guestZoom === 2 ? 3 : 2))
             Blank()
-            Button(this.guestStopRequested ? '正在退出…' : '返回启动器')
+            Button(this.guestStopRequested ? '正在退出…' : '返回启动器').backgroundColor('#262626').fontColor('#EEEEEE').borderRadius(4)
               .enabled(this.guestPid > 0 && !this.guestStopRequested)
               .onClick(() => this.confirmStop())
           }.width('100%').padding({left: 12, right: 12, top: 4, bottom: 4})
-        }.width('100%').height('100%').backgroundColor('#031323')
+        }.width('100%').height('100%').backgroundColor('#101010')
         if (!this.guestFrame) {
           Column({space: 14}) {
-            LoadingProgress().color('#F7D89A').width(38).height(38)
-            Text('正在启动云游戏…').fontSize(17).fontColor('#F5ECD9')
+            LoadingProgress().color('#E8E8E8').width(38).height(38)
           }.hitTestBehavior(HitTestMode.None)
         }
       } else {
@@ -1071,8 +1090,8 @@ struct Index {
               }
             })
           if (this.browserStatus.length > 0) { Text(this.browserStatus).fontColor(Color.White).fontSize(14) }
-          Button('返回登录页').onClick(() => this.browser.back()).margin(8)
-        }.width('100%').height('100%').backgroundColor('#101820')
+          Button('返回登录页').backgroundColor('#262626').fontColor('#EEEEEE').borderRadius(4).onClick(() => this.browser.back()).margin(8)
+        }.width('100%').height('100%').backgroundColor('#101010')
       }
     }.width('100%').height('100%')
   }
